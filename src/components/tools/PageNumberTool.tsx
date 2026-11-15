@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Hash, Download, Loader2 } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Hash, Download, Loader2, CheckCircle2, RotateCcw, FileText } from 'lucide-react';
 import { FileDropzone } from '../ui/FileDropzone';
 import { addPageNumbers, downloadBlob } from '../../lib/pdf-service';
 
@@ -11,12 +11,22 @@ export const PageNumberTool: React.FC = () => {
   const [startNumber, setStartNumber] = useState(1);
   const [fontSize, setFontSize] = useState(12);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isDone, setIsDone] = useState(false);
+  const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
+  const [resultFileName, setResultFileName] = useState('');
+
+  useEffect(() => {
+    return () => {
+      if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+    };
+  }, [downloadUrl]);
 
   const handleApply = async () => {
     if (!file) return;
 
     try {
       setIsProcessing(true);
+      setIsDone(false);
       const numberedBlob = await addPageNumbers(file, {
         format,
         position,
@@ -24,10 +34,18 @@ export const PageNumberTool: React.FC = () => {
         startNumber,
         fontSize,
       });
-      downloadBlob(numberedBlob, `numbered_${Date.now()}.pdf`);
+
+      const fileName = `numbered_${file.name.replace(/\.pdf$/i, '')}.pdf`;
+      const url = URL.createObjectURL(numberedBlob);
+      if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+      setDownloadUrl(url);
+      setResultFileName(fileName);
+      setIsDone(true);
+
+      downloadBlob(numberedBlob, fileName);
     } catch (err) {
       console.error(err);
-      alert('เกิดข้อผิดพลาดในการใส่เลขหน้า');
+      alert('เกิดข้อผิดพลาดในการใส่เลขหน้า กรุณาลองใหม่อีกครั้ง');
     } finally {
       setIsProcessing(false);
     }
@@ -145,7 +163,7 @@ export const PageNumberTool: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex justify-center">
+          <div className="flex flex-col items-center gap-4">
             <button
               type="button"
               disabled={isProcessing}
@@ -155,15 +173,56 @@ export const PageNumberTool: React.FC = () => {
               {isProcessing ? (
                 <>
                   <Loader2 className="h-5 w-5 animate-spin" />
-                  กำลังใส่เลขหน้า...
+                  กำลังใส่เลขหน้าลงในเอกสาร...
                 </>
               ) : (
                 <>
                   <Download className="h-5 w-5" />
-                  ดาวน์โหลด PDF พร้อมเลขหน้า
+                  เริ่มใส่เลขหน้าและดาวน์โหลด
                 </>
               )}
             </button>
+
+            {isDone && downloadUrl && (
+              <div className="w-full rounded-2xl border border-emerald-200 bg-emerald-50/90 p-5 shadow-xs dark:border-emerald-900/50 dark:bg-emerald-950/30">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-xs">
+                      <CheckCircle2 className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h4 className="text-sm font-bold text-emerald-950 dark:text-emerald-200">
+                        ใส่เลขหน้า PDF สำเร็จเรียบร้อย!
+                      </h4>
+                      <p className="text-xs text-emerald-700 dark:text-emerald-400">
+                        ระบบดาวน์โหลดไฟล์ <span className="font-semibold">{resultFileName}</span> ให้อัตโนมัติแล้ว
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <a
+                      href={downloadUrl}
+                      download={resultFileName}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-emerald-700"
+                    >
+                      <Download className="h-4 w-4" />
+                      ดาวน์โหลดอีกครั้ง
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFile(null);
+                        setIsDone(false);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      ใส่เลขหน้าไฟล์อื่น
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

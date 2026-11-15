@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Droplet, Download, Loader2, Palette } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Droplet, Download, Loader2, Palette, CheckCircle2, RotateCcw } from 'lucide-react';
 import { FileDropzone } from '../ui/FileDropzone';
 import { addWatermark, downloadBlob } from '../../lib/pdf-service';
 
@@ -11,6 +11,15 @@ export const WatermarkTool: React.FC = () => {
   const [fontSize, setFontSize] = useState(48);
   const [colorHex, setColorHex] = useState('#ff0000');
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isDone, setIsDone] = useState(false);
+  const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
+  const [resultFileName, setResultFileName] = useState('');
+
+  useEffect(() => {
+    return () => {
+      if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+    };
+  }, [downloadUrl]);
 
   const hexToRgb = (hex: string) => {
     const r = parseInt(hex.slice(1, 3), 16) / 255;
@@ -24,6 +33,7 @@ export const WatermarkTool: React.FC = () => {
 
     try {
       setIsProcessing(true);
+      setIsDone(false);
       const color = hexToRgb(colorHex);
       const watermarkedBlob = await addWatermark(file, {
         text,
@@ -32,10 +42,18 @@ export const WatermarkTool: React.FC = () => {
         fontSize,
         color,
       });
-      downloadBlob(watermarkedBlob, `watermarked_${Date.now()}.pdf`);
+
+      const fileName = `watermarked_${file.name.replace(/\.pdf$/i, '')}.pdf`;
+      const url = URL.createObjectURL(watermarkedBlob);
+      if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+      setDownloadUrl(url);
+      setResultFileName(fileName);
+      setIsDone(true);
+
+      downloadBlob(watermarkedBlob, fileName);
     } catch (err) {
       console.error(err);
-      alert('เกิดข้อผิดพลาดในการใส่ลายน้ำ');
+      alert('เกิดข้อผิดพลาดในการใส่ลายน้ำ กรุณาลองใหม่อีกครั้ง');
     } finally {
       setIsProcessing(false);
     }
@@ -171,7 +189,7 @@ export const WatermarkTool: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex justify-center">
+          <div className="flex flex-col items-center gap-4">
             <button
               type="button"
               disabled={isProcessing || !text.trim()}
@@ -186,10 +204,51 @@ export const WatermarkTool: React.FC = () => {
               ) : (
                 <>
                   <Download className="h-5 w-5" />
-                  ดาวน์โหลด PDF พร้อมลายน้ำ
+                  เริ่มใส่ลายน้ำและดาวน์โหลด
                 </>
               )}
             </button>
+
+            {isDone && downloadUrl && (
+              <div className="w-full rounded-2xl border border-emerald-200 bg-emerald-50/90 p-5 shadow-xs dark:border-emerald-900/50 dark:bg-emerald-950/30">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-xs">
+                      <CheckCircle2 className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h4 className="text-sm font-bold text-emerald-950 dark:text-emerald-200">
+                        ใส่ลายน้ำ PDF สำเร็จเรียบร้อย!
+                      </h4>
+                      <p className="text-xs text-emerald-700 dark:text-emerald-400">
+                        ระบบดาวน์โหลดไฟล์ <span className="font-semibold">{resultFileName}</span> ให้อัตโนมัติแล้ว
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <a
+                      href={downloadUrl}
+                      download={resultFileName}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-emerald-700"
+                    >
+                      <Download className="h-4 w-4" />
+                      ดาวน์โหลดอีกครั้ง
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFile(null);
+                        setIsDone(false);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      ใส่ลายน้ำไฟล์อื่น
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

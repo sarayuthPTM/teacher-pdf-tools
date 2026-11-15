@@ -460,6 +460,58 @@ export async function pdfToImages(
 }
 
 /**
+ * Render any text (including Thai tonemarks, Thai numerals, and custom fonts)
+ * to a high-resolution transparent PNG Uint8Array for seamless PDF embedding.
+ */
+function renderTextToPngBytes(
+  text: string,
+  fontSize: number,
+  colorRgb: { r: number; g: number; b: number },
+  opacity: number = 1.0,
+  fontFamily: string = 'Sarabun, Prompt, "TH Sarabun New", sans-serif'
+): { bytes: Uint8Array; width: number; height: number } {
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Cannot get canvas context');
+
+  // Use 2.5x scale for crisp high-resolution text rendering
+  const scale = 2.5;
+  const scaledFontSize = Math.round(fontSize * scale);
+  const fontSpec = `bold ${scaledFontSize}px ${fontFamily}`;
+  ctx.font = fontSpec;
+
+  const metrics = ctx.measureText(text);
+  const textWidth = Math.ceil(metrics.width);
+  const textHeight = Math.ceil(scaledFontSize * 1.5);
+  const padding = Math.ceil(20 * scale);
+
+  canvas.width = textWidth + padding * 2;
+  canvas.height = textHeight + padding * 2;
+
+  ctx.font = fontSpec;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = `rgba(${Math.round(colorRgb.r * 255)}, ${Math.round(colorRgb.g * 255)}, ${Math.round(colorRgb.b * 255)}, ${opacity})`;
+  ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+
+  const dataUrl = canvas.toDataURL('image/png');
+  canvas.width = 0;
+  canvas.height = 0;
+
+  const binaryString = atob(dataUrl.split(',')[1]);
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+
+  return {
+    bytes,
+    width: (textWidth + padding * 2) / scale,
+    height: (textHeight + padding * 2) / scale,
+  };
+}
+
+/**
  * Add Page Numbers to PDF (Arabic or Thai numerals)
  */
 export async function addPageNumbers(
@@ -474,9 +526,7 @@ export async function addPageNumbers(
 ): Promise<Blob> {
   const arrayBuffer = await file.arrayBuffer();
   const pdfDoc = await PDFDocument.load(arrayBuffer, { ignoreEncryption: true });
-  const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const pages = pdfDoc.getPages();
-  const totalPages = pages.length;
 
   const thaiDigits = ['๐', '๑', '๒', '๓', '๔', '๕', '๖', '๗', '๘', '๙'];
   const toThaiNumber = (num: number) =>
@@ -485,36 +535,39 @@ export async function addPageNumbers(
       .map((d) => thaiDigits[parseInt(d, 10)] || d)
       .join('');
 
-  pages.forEach((page, index) => {
+  const fontSize = options.fontSize || 12;
+  const color = { r: 0.2, g: 0.2, b: 0.2 };
+
+  for (let index = 0; index < pages.length; index++) {
+    const page = pages[index];
     const pageNum = (options.startNumber || 1) + index;
     const pageStr = options.format === 'thai' ? toThaiNumber(pageNum) : String(pageNum);
     const text = options.prefix ? `${options.prefix} ${pageStr}` : `${pageStr}`;
 
-    const { width, height } = page.getSize();
-    const size = options.fontSize || 12;
-    const textWidth = font.widthOfTextAtSize(text, size);
+    const rendered = renderTextToPngBytes(text, fontSize, color, 1.0);
+    const embeddedImg = await pdfDoc.embedPng(rendered.bytes);
 
-    let x = width / 2 - textWidth / 2;
-    let y = 25;
+    const { width, height } = page.getSize();
+    let x = width / 2 - rendered.width / 2;
+    let y = 15;
 
     if (options.position === 'bottom-right') {
-      x = width - textWidth - 30;
-      y = 25;
+      x = width - rendered.width - 20;
+      y = 15;
     } else if (options.position === 'top-right') {
-      x = width - textWidth - 30;
-      y = height - 30;
+      x = width - rendered.width - 20;
+      y = height - rendered.height - 15;
     }
 
-    page.drawText(text, {
+    page.drawImage(embeddedImg, {
       x,
       y,
-      size,
-      font,
-      color: rgb(0.2, 0.2, 0.2),
+      width: rendered.width,
+      height: rendered.height,
     });
-  });
+  }
 
-  const bytes = await pdfDoc.save();
+  const bytes = await pdfDoc.save({ useObjectStreams: true });
   return new Blob([bytes as any], { type: 'application/pdf' });
 }
 
@@ -533,26 +586,30 @@ export async function addWatermark(
 ): Promise<Blob> {
   const arrayBuffer = await file.arrayBuffer();
   const pdfDoc = await PDFDocument.load(arrayBuffer, { ignoreEncryption: true });
-  const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const pages = pdfDoc.getPages();
 
-  pages.forEach((page) => {
-    const { width, height } = page.getSize();
-    if (options.text) {
-      const textWidth = font.widthOfTextAtSize(options.text, options.fontSize);
-      page.drawText(options.text, {
-        x: width / 2 - textWidth / 2,
-        y: height / 2,
-        size: options.fontSize,
-        font,
-        color: rgb(options.color.r, options.color.g, options.color.b),
-        opacity: options.opacity,
+  if (options.text) {
+    const rendered = renderTextToPngBytes(
+      options.text,
+      options.fontSize,
+      options.color,
+      options.opacity
+    );
+    const embeddedImg = await pdfDoc.embedPng(rendered.bytes);
+
+    pages.forEach((page) => {
+      const { width, height } = page.getSize();
+      page.drawImage(embeddedImg, {
+        x: width / 2 - rendered.width / 2,
+        y: height / 2 - rendered.height / 2,
+        width: rendered.width,
+        height: rendered.height,
         rotate: degrees(options.rotation),
       });
-    }
-  });
+    });
+  }
 
-  const bytes = await pdfDoc.save();
+  const bytes = await pdfDoc.save({ useObjectStreams: true });
   return new Blob([bytes as any], { type: 'application/pdf' });
 }
 
