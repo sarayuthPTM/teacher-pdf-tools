@@ -26,6 +26,7 @@ import {
   Zap,
   FileEdit,
   MoveHorizontal,
+  EyeOff,
 } from 'lucide-react';
 import { ToolDefinition, ToolId } from './types';
 import { SiteSettings } from './types/admin';
@@ -66,6 +67,7 @@ import { PageOffsetTool } from './components/tools/PageOffsetTool';
 import { ProtectTool } from './components/tools/ProtectTool';
 import { ScanTool } from './components/tools/ScanTool';
 import { AnnotateTool } from './components/tools/AnnotateTool';
+import { RedactTool } from './components/tools/RedactTool';
 
 const allToolsDefinition: ToolDefinition[] = [
   // --- CORE PDF EDITOR ---
@@ -338,6 +340,22 @@ const allToolsDefinition: ToolDefinition[] = [
     category: 'pdf',
   },
   {
+    id: 'redact',
+    title: 'ปิดทับข้อมูลลับ (Redact PDF)',
+    description: 'ดำคล้ำหรือเบลอข้อมูลที่บอบบางแบบถาวร ลบข้อความใต้กล่องจริง ป้องกันการคัดลอก 100%',
+    icon: EyeOff,
+    gradientFrom: 'from-rose-100/90 dark:from-rose-950/40',
+    gradientTo: 'to-red-50/70 dark:to-red-900/20',
+    borderColor: 'border-rose-300 dark:border-rose-800/60',
+    hoverBorder: 'hover:border-rose-500 dark:hover:border-rose-400',
+    iconBgFrom: 'from-rose-600',
+    iconBgTo: 'to-red-700',
+    iconColor: 'text-rose-600',
+    badge: 'ลบข้อมูลถาวร 🛡️',
+    badgeColor: 'bg-rose-100 text-rose-700 dark:bg-rose-900/60 dark:text-rose-300',
+    category: 'pdf',
+  },
+  {
     id: 'sign',
     title: 'เซ็นเอกสาร PDF',
     description: 'วาด อัปโหลด หรือพิมพ์ลายเซ็น แล้ววางตำแหน่งบนหน้าเอกสาร',
@@ -536,6 +554,8 @@ export const App: React.FC = () => {
         return <PageOffsetTool />;
       case 'protect':
         return <ProtectTool />;
+      case 'redact':
+        return <RedactTool />;
       case 'scan':
         return <ScanTool />;
       case 'annotate':

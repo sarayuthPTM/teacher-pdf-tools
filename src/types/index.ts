@@ -21,7 +21,8 @@ export type ToolId =
   | 'annotate'
   | 'qr-code'
   | 'pdf-to-word'
-  | 'page-offset';
+  | 'page-offset'
+  | 'redact';
 
 export interface ToolDefinition {
   id: ToolId;

@@ -1053,3 +1053,202 @@ export async function adjustPdfMargins(
   return new Blob([pdfBytes as any], { type: 'application/pdf' });
 }
 
+export interface RedactionBox {
+  id: string;
+  pageIndex: number; // 0-based
+  xPct: number; // 0..1 from left
+  yPct: number; // 0..1 from top
+  wPct: number; // 0..1 width
+  hPct: number; // 0..1 height
+  mode: 'solid' | 'blur';
+  color: string; // Hex color e.g. '#000000'
+  label?: string; // Optional overlay label e.g. '[ปกปิดข้อมูล]'
+}
+
+function getContrastTextColor(hexColor: string): string {
+  const clean = hexColor.replace('#', '');
+  if (clean.length !== 6) return '#ffffff';
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+  return luminance > 155 ? '#0f172a' : '#ffffff';
+}
+
+function applyIrreversibleBlur(
+  ctx: CanvasRenderingContext2D,
+  rx: number,
+  ry: number,
+  rw: number,
+  rh: number
+): void {
+  const sx = Math.max(0, Math.floor(rx));
+  const sy = Math.max(0, Math.floor(ry));
+  const sw = Math.max(2, Math.floor(rw));
+  const sh = Math.max(2, Math.floor(rh));
+
+  // Downsample aggressively so glyph shapes are permanently destroyed at pixel level
+  const minDim = Math.min(sw, sh);
+  const blockSize = Math.max(12, Math.min(30, Math.round(minDim * 0.2)));
+  const smallW = Math.max(2, Math.round(sw / blockSize));
+  const smallH = Math.max(2, Math.round(sh / blockSize));
+
+  const smallCanvas = document.createElement('canvas');
+  smallCanvas.width = smallW;
+  smallCanvas.height = smallH;
+  const sCtx = smallCanvas.getContext('2d');
+  if (!sCtx) return;
+
+  sCtx.imageSmoothingEnabled = true;
+  sCtx.imageSmoothingQuality = 'high';
+  sCtx.drawImage(ctx.canvas, sx, sy, sw, sh, 0, 0, smallW, smallH);
+
+  // Upscale back smoothly into target region (cross-browser safe, works on iOS Safari)
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(rx, ry, rw, rh);
+  ctx.clip();
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(smallCanvas, 0, 0, smallW, smallH, rx, ry, rw, rh);
+
+  // Subtle frosted tint so blurred redaction boundary is clean and unmistakable
+  ctx.fillStyle = 'rgba(241, 245, 249, 0.22)';
+  ctx.fillRect(rx, ry, rw, rh);
+  ctx.restore();
+
+  smallCanvas.width = 0;
+  smallCanvas.height = 0;
+}
+
+/**
+ * Permanently redact sensitive areas of a PDF.
+ * Only pages containing redaction boxes are rasterized/flattened (permanently destroying
+ * underlying text/vectors inside the redacted regions), while unredacted pages are copied intact.
+ */
+export async function redactPdf(
+  file: File,
+  boxes: RedactionBox[],
+  onProgress?: (current: number, total: number) => void
+): Promise<Blob> {
+  const arrayBuffer = await file.arrayBuffer();
+  const origPdfDoc = await PDFDocument.load(arrayBuffer.slice(0), { ignoreEncryption: true });
+  const totalPages = origPdfDoc.getPageCount();
+
+  const boxesByPage = new Map<number, RedactionBox[]>();
+  for (const box of boxes) {
+    const list = boxesByPage.get(box.pageIndex) || [];
+    list.push(box);
+    boxesByPage.set(box.pageIndex, list);
+  }
+
+  const outPdf = await PDFDocument.create();
+  const pdfJsDoc =
+    boxesByPage.size > 0
+      ? await pdfjsLib.getDocument({ data: arrayBuffer.slice(0) }).promise
+      : null;
+
+  for (let pageIndex = 0; pageIndex < totalPages; pageIndex++) {
+    const pageBoxes = boxesByPage.get(pageIndex);
+
+    if (!pageBoxes || pageBoxes.length === 0 || !pdfJsDoc) {
+      const [copiedPage] = await outPdf.copyPages(origPdfDoc, [pageIndex]);
+      outPdf.addPage(copiedPage);
+    } else {
+      const page = await pdfJsDoc.getPage(pageIndex + 1);
+      const baseViewport = page.getViewport({ scale: 1.0 });
+      // Target ~2.5x resolution, capped safely below 2800px max dimension for mobile RAM safety
+      const maxDim = Math.max(baseViewport.width, baseViewport.height);
+      const scale = Math.min(2.5, 2800 / Math.max(1, maxDim));
+      const viewport = page.getViewport({ scale });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.floor(viewport.width));
+      canvas.height = Math.max(1, Math.floor(viewport.height));
+      const ctx = canvas.getContext('2d');
+
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        await page.render({ canvasContext: ctx, viewport }).promise;
+
+        for (const box of pageBoxes) {
+          const rx = Math.max(0, Math.min(1, box.xPct)) * canvas.width;
+          const ry = Math.max(0, Math.min(1, box.yPct)) * canvas.height;
+          const rw = Math.max(0.005, Math.min(1, box.wPct)) * canvas.width;
+          const rh = Math.max(0.005, Math.min(1, box.hPct)) * canvas.height;
+
+          if (box.mode === 'blur') {
+            applyIrreversibleBlur(ctx, rx, ry, rw, rh);
+          } else {
+            ctx.fillStyle = box.color || '#000000';
+            ctx.fillRect(rx, ry, rw, rh);
+          }
+
+          if (box.label && box.label.trim()) {
+            const label = box.label.trim();
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(rx, ry, rw, rh);
+            ctx.clip();
+
+            // Compute adaptive font size that fits inside box bounds
+            let fontPx = Math.max(10 * scale, Math.min(rh * 0.58, 22 * scale));
+            const fontStack = 'Sarabun, Prompt, "TH Sarabun New", sans-serif';
+            ctx.font = `bold ${Math.round(fontPx)}px ${fontStack}`;
+            const measured = ctx.measureText(label);
+            const maxLabelWidth = rw * 0.88;
+            if (measured.width > maxLabelWidth && measured.width > 0) {
+              fontPx = Math.max(8, fontPx * (maxLabelWidth / measured.width));
+              ctx.font = `bold ${Math.round(fontPx)}px ${fontStack}`;
+            }
+
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+
+            if (box.mode === 'blur') {
+              ctx.fillStyle = '#0f172a';
+              ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+              ctx.lineWidth = Math.max(2, fontPx * 0.16);
+              ctx.strokeText(label, rx + rw / 2, ry + rh / 2);
+              ctx.fillText(label, rx + rw / 2, ry + rh / 2);
+            } else {
+              ctx.fillStyle = getContrastTextColor(box.color || '#000000');
+              ctx.fillText(label, rx + rw / 2, ry + rh / 2);
+            }
+            ctx.restore();
+          }
+        }
+
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        canvas.width = 0;
+        canvas.height = 0;
+
+        const base64Part = dataUrl.split(',')[1];
+        const binaryString = atob(base64Part);
+        const jpegBytes = new Uint8Array(binaryString.length);
+        for (let b = 0; b < binaryString.length; b++) {
+          jpegBytes[b] = binaryString.charCodeAt(b);
+        }
+
+        const embeddedImg = await outPdf.embedJpg(jpegBytes);
+        const newPage = outPdf.addPage([baseViewport.width, baseViewport.height]);
+        newPage.drawImage(embeddedImg, {
+          x: 0,
+          y: 0,
+          width: baseViewport.width,
+          height: baseViewport.height,
+        });
+      }
+    }
+
+    if (onProgress) onProgress(pageIndex + 1, totalPages);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+
+  const outBytes = await outPdf.save({ useObjectStreams: true });
+  return new Blob([outBytes as any], { type: 'application/pdf' });
+}
+
