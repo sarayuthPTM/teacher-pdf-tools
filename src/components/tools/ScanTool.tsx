@@ -101,15 +101,16 @@ export const ScanTool: React.FC = () => {
   const [warpedImage, setWarpedImage] = useState<string>('');
   const [activeFilter, setActiveFilter] = useState<ScannerFilter>('magic');
   const [brightness, setBrightness] = useState<number>(0);
-  const [contrast, setContrast] = useState<number>(1.1);
-  const [shadowClean, setShadowClean] = useState<number>(45);
+  const [contrast, setContrast] = useState<number>(1.0);
+  const [shadowClean, setShadowClean] = useState<number>(50);
   const [previewResultUrl, setPreviewResultUrl] = useState<string>('');
+  const [isApplyingFilter, setIsApplyingFilter] = useState<boolean>(false);
   const [showSliders, setShowSliders] = useState<boolean>(false);
 
   const cropContainerRef = useRef<HTMLDivElement>(null);
 
   /**
-   * Camera Hardware Control
+   * Camera Hardware Control (High-Definition Capture)
    */
   const startCamera = async (facing: 'environment' | 'user' = facingMode) => {
     stopCamera();
@@ -122,8 +123,8 @@ export const ScanTool: React.FC = () => {
       const constraints: MediaStreamConstraints = {
         video: {
           facingMode: { ideal: facing },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
+          width: { ideal: 3840, min: 1280 },
+          height: { ideal: 2160, min: 720 },
         },
         audio: false,
       };
@@ -131,6 +132,14 @@ export const ScanTool: React.FC = () => {
       const stream = await navigator.mediaDevices.getUserMedia(constraints);
       setCameraStream(stream);
       setHasCameraPermission(true);
+
+      // Enable continuous autofocus if supported by device camera
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack && 'applyConstraints' in videoTrack) {
+        videoTrack
+          .applyConstraints({ advanced: [{ focusMode: 'continuous' } as any] })
+          .catch(() => {});
+      }
 
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
@@ -182,25 +191,57 @@ export const ScanTool: React.FC = () => {
     }
   };
 
-  const capturePhoto = () => {
+  const capturePhoto = async () => {
     const video = videoRef.current;
     if (!video) return;
 
     setIsFlashEffect(true);
     setTimeout(() => setIsFlashEffect(false), 200);
 
-    const w = video.videoWidth || 1920;
-    const h = video.videoHeight || 1080;
+    let photoDataUrl = '';
 
-    const canvas = captureCanvasRef.current || document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
+    // Prefer native still-photo capture (full camera sensor resolution) when supported
+    const track = cameraStream?.getVideoTracks()[0];
+    if (track && typeof (window as any).ImageCapture === 'function') {
+      try {
+        const imageCapture = new (window as any).ImageCapture(track);
+        const blob: Blob = await imageCapture.takePhoto();
+        const bitmap = await createImageBitmap(blob);
+        const maxSide = Math.max(bitmap.width, bitmap.height);
+        const scale = maxSide > 2800 ? 2800 / maxSide : 1;
+        const w = Math.max(1, Math.round(bitmap.width * scale));
+        const h = Math.max(1, Math.round(bitmap.height * scale));
 
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+        const canvas = captureCanvasRef.current || document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(bitmap, 0, 0, w, h);
+          photoDataUrl = canvas.toDataURL('image/jpeg', 0.97);
+        }
+        bitmap.close();
+      } catch {
+        // Fallback smoothly to video stream frame capture below
+      }
+    }
 
-    ctx.drawImage(video, 0, 0, w, h);
-    const photoDataUrl = canvas.toDataURL('image/jpeg', 0.95);
+    if (!photoDataUrl) {
+      const w = video.videoWidth || 1920;
+      const h = video.videoHeight || 1080;
+
+      const canvas = captureCanvasRef.current || document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      ctx.drawImage(video, 0, 0, w, h);
+      photoDataUrl = canvas.toDataURL('image/jpeg', 0.97);
+    }
 
     setRawSourceImage(photoDataUrl);
     setCropRotation(0);
@@ -245,7 +286,60 @@ export const ScanTool: React.FC = () => {
   }, []);
 
   /**
-   * Perspective Transform / Homography Warp algorithm
+   * Solve 8-DOF 3x3 Projective Homography matrix mapping (x, y) -> (u, v)
+   */
+  const computeHomography = (
+    srcPts: { x: number; y: number }[],
+    dstPts: { x: number; y: number }[]
+  ): number[] | null => {
+    const A: number[][] = [];
+    const B: number[] = [];
+
+    for (let i = 0; i < 4; i++) {
+      const { x, y } = srcPts[i];
+      const { x: u, y: v } = dstPts[i];
+      A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]);
+      B.push(u);
+      A.push([0, 0, 0, x, y, 1, -v * x, -v * y]);
+      B.push(v);
+    }
+
+    // Gaussian elimination with partial pivoting
+    const n = 8;
+    for (let col = 0; col < n; col++) {
+      let pivotRow = col;
+      let maxVal = Math.abs(A[col][col]);
+      for (let row = col + 1; row < n; row++) {
+        if (Math.abs(A[row][col]) > maxVal) {
+          maxVal = Math.abs(A[row][col]);
+          pivotRow = row;
+        }
+      }
+      if (maxVal < 1e-10) return null;
+
+      if (pivotRow !== col) {
+        [A[col], A[pivotRow]] = [A[pivotRow], A[col]];
+        [B[col], B[pivotRow]] = [B[pivotRow], B[col]];
+      }
+
+      const pivot = A[col][col];
+      for (let j = col; j < n; j++) A[col][j] /= pivot;
+      B[col] /= pivot;
+
+      for (let row = 0; row < n; row++) {
+        if (row === col) continue;
+        const factor = A[row][col];
+        if (factor === 0) continue;
+        for (let j = col; j < n; j++) A[row][j] -= factor * A[col][j];
+        B[row] -= factor * B[col];
+      }
+    }
+
+    return [...B, 1];
+  };
+
+  /**
+   * True Projective Perspective Transform with 4-tap Bilinear Interpolation & HD Scaling
    */
   const warpPerspective = (sourceDataUrl: string, cornerPts: CornerPoints): Promise<string> => {
     return new Promise((resolve) => {
@@ -263,13 +357,14 @@ export const ScanTool: React.FC = () => {
         const dist = (a: { x: number; y: number }, b: { x: number; y: number }) =>
           Math.hypot(a.x - b.x, a.y - b.y);
 
-        const topW = dist(p0, p1);
-        const botW = dist(p3, p2);
-        const leftH = dist(p0, p3);
-        const rightH = dist(p1, p2);
+        const rawW = Math.max(120, Math.max(dist(p0, p1), dist(p3, p2)));
+        const rawH = Math.max(120, Math.max(dist(p0, p3), dist(p1, p2)));
 
-        const dstW = Math.max(120, Math.round(Math.max(topW, botW)));
-        const dstH = Math.max(120, Math.round(Math.max(leftH, rightH)));
+        // Ensure HD output (~1800px minimum long side for crisp Thai fonts, capped at 2500px)
+        const rawMax = Math.max(rawW, rawH);
+        const scaleMult = rawMax < 1800 ? 1800 / rawMax : rawMax > 2500 ? 2500 / rawMax : 1;
+        const dstW = Math.max(120, Math.round(rawW * scaleMult));
+        const dstH = Math.max(120, Math.round(rawH * scaleMult));
 
         const srcCanvas = document.createElement('canvas');
         srcCanvas.width = srcW;
@@ -283,52 +378,96 @@ export const ScanTool: React.FC = () => {
         dstCanvas.width = dstW;
         dstCanvas.height = dstH;
         const dstCtx = dstCanvas.getContext('2d');
-        if (!dstCtx) return resolve(sourceDataUrl);
+        if (!dstCtx) {
+          srcCanvas.width = 0;
+          srcCanvas.height = 0;
+          return resolve(sourceDataUrl);
+        }
 
         const dstImageData = dstCtx.createImageData(dstW, dstH);
         const dstData = dstImageData.data;
 
-        // Bilinear inverse mapping
+        const H = computeHomography(
+          [
+            { x: 0, y: 0 },
+            { x: dstW - 1, y: 0 },
+            { x: dstW - 1, y: dstH - 1 },
+            { x: 0, y: dstH - 1 },
+          ],
+          [p0, p1, p2, p3]
+        );
+
         for (let y = 0; y < dstH; y++) {
           const v = y / (dstH - 1 || 1);
           const invV = 1 - v;
 
           for (let x = 0; x < dstW; x++) {
-            const u = x / (dstW - 1 || 1);
-            const invU = 1 - u;
+            let srcX: number;
+            let srcY: number;
 
-            const srcX =
-              invU * invV * p0.x +
-              u * invV * p1.x +
-              u * v * p2.x +
-              invU * v * p3.x;
+            if (H) {
+              const denom = H[6] * x + H[7] * y + 1;
+              srcX = (H[0] * x + H[1] * y + H[2]) / denom;
+              srcY = (H[3] * x + H[4] * y + H[5]) / denom;
+            } else {
+              const u = x / (dstW - 1 || 1);
+              const invU = 1 - u;
+              srcX = invU * invV * p0.x + u * invV * p1.x + u * v * p2.x + invU * v * p3.x;
+              srcY = invU * invV * p0.y + u * invV * p1.y + u * v * p2.y + invU * v * p3.y;
+            }
 
-            const srcY =
-              invU * invV * p0.y +
-              u * invV * p1.y +
-              u * v * p2.y +
-              invU * v * p3.y;
+            // Clamp inside source bounds and perform smooth 4-tap bilinear interpolation
+            const cx = Math.max(0, Math.min(srcW - 1.001, srcX));
+            const cy = Math.max(0, Math.min(srcH - 1.001, srcY));
+            const x0 = Math.floor(cx);
+            const y0 = Math.floor(cy);
+            const x1 = Math.min(srcW - 1, x0 + 1);
+            const y1 = Math.min(srcH - 1, y0 + 1);
+            const fx = cx - x0;
+            const fy = cy - y0;
 
-            const sx = Math.max(0, Math.min(srcW - 1, Math.round(srcX)));
-            const sy = Math.max(0, Math.min(srcH - 1, Math.round(srcY)));
-            const srcIdx = (sy * srcW + sx) * 4;
+            const w00 = (1 - fx) * (1 - fy);
+            const w10 = fx * (1 - fy);
+            const w01 = (1 - fx) * fy;
+            const w11 = fx * fy;
+
+            const i00 = (y0 * srcW + x0) * 4;
+            const i10 = (y0 * srcW + x1) * 4;
+            const i01 = (y1 * srcW + x0) * 4;
+            const i11 = (y1 * srcW + x1) * 4;
             const dstIdx = (y * dstW + x) * 4;
 
-            dstData[dstIdx] = srcData[srcIdx];
-            dstData[dstIdx + 1] = srcData[srcIdx + 1];
-            dstData[dstIdx + 2] = srcData[srcIdx + 2];
+            dstData[dstIdx] =
+              srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11;
+            dstData[dstIdx + 1] =
+              srcData[i00 + 1] * w00 +
+              srcData[i10 + 1] * w10 +
+              srcData[i01 + 1] * w01 +
+              srcData[i11 + 1] * w11;
+            dstData[dstIdx + 2] =
+              srcData[i00 + 2] * w00 +
+              srcData[i10 + 2] * w10 +
+              srcData[i01 + 2] * w01 +
+              srcData[i11 + 2] * w11;
             dstData[dstIdx + 3] = 255;
           }
         }
 
         dstCtx.putImageData(dstImageData, 0, 0);
-        resolve(dstCanvas.toDataURL('image/jpeg', 0.95));
+        const resultUrl = dstCanvas.toDataURL('image/jpeg', 0.96);
+
+        srcCanvas.width = 0;
+        srcCanvas.height = 0;
+        dstCanvas.width = 0;
+        dstCanvas.height = 0;
+        resolve(resultUrl);
       };
     });
   };
 
   /**
-   * Clear Scanner filter processing engine
+   * Pro Clear Scanner Engine:
+   * Integral-Image Local Illumination Normalization + Coring Unsharp Sharpening + Smooth Anti-Aliased Filters
    */
   const applyClearScannerFilters = (
     dataUrl: string,
@@ -356,76 +495,179 @@ export const ScanTool: React.FC = () => {
         ctx.drawImage(img, -img.width / 2, -img.height / 2);
         ctx.restore();
 
-        if (filterMode === 'original' && bright === 0 && cont === 1.0) {
-          return resolve(canvas.toDataURL('image/jpeg', 0.92));
+        const w = canvas.width;
+        const h = canvas.height;
+
+        if (filterMode === 'original' && bright === 0 && Math.abs(cont - 1.0) < 0.01) {
+          const out = canvas.toDataURL('image/jpeg', 0.95);
+          canvas.width = 0;
+          canvas.height = 0;
+          return resolve(out);
         }
 
-        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const imgData = ctx.getImageData(0, 0, w, h);
         const d = imgData.data;
-        const factor = (259 * (cont * 100 + 255)) / (255 * (259 - cont * 100));
+        const pixelCount = w * h;
 
-        for (let i = 0; i < d.length; i += 4) {
-          let r = d[i];
-          let g = d[i + 1];
-          let b = d[i + 2];
-          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        // 1. Precompute Luminance & Integral Image (O(W*H) Summed-Area Table)
+        const lumArr = new Float32Array(pixelCount);
+        const stride = w + 1;
+        const sat = new Float64Array(stride * (h + 1));
 
-          if (filterMode === 'magic') {
-            // Clear Scanner "ชัดเจน (Magic Color)":
-            const threshold = Math.max(90, 165 - shadowThreshold * 0.85);
-            if (lum > threshold) {
-              const boost = (lum - threshold) / (255 - threshold);
-              r = Math.min(255, r + (255 - r) * (0.65 + boost * 0.35));
-              g = Math.min(255, g + (255 - g) * (0.65 + boost * 0.35));
-              b = Math.min(255, b + (255 - b) * (0.65 + boost * 0.35));
-            } else {
-              r = Math.max(0, r * 0.85);
-              g = Math.max(0, g * 0.85);
-              b = Math.max(0, b * 0.85);
-            }
-            r = factor * (r - 128) + 128 + bright;
-            g = factor * (g - 128) + 128 + bright;
-            b = factor * (b - 128) + 128 + bright;
-          } else if (filterMode === 'document') {
-            // Clear Scanner "เอกสาร (Document)":
-            const threshold = Math.max(80, 155 - shadowThreshold * 0.7);
-            if (lum > threshold) {
-              const clean = Math.min(255, lum + (255 - lum) * 0.8);
-              r = clean;
-              g = clean;
-              b = clean;
-            } else {
-              const dark = lum * 0.8;
-              r = dark;
-              g = dark;
-              b = dark;
-            }
-            r = factor * (r - 128) + 128 + bright;
-            g = factor * (g - 128) + 128 + bright;
-            b = factor * (b - 128) + 128 + bright;
-          } else if (filterMode === 'photo') {
-            r = factor * (r - 128) + 128 + bright + 5;
-            g = factor * (g - 128) + 128 + bright + 5;
-            b = factor * (b - 128) + 128 + bright + 5;
-          } else if (filterMode === 'color') {
-            r = factor * (r - 128) + 128 + bright + 15;
-            g = factor * (g - 128) + 128 + bright + 15;
-            b = factor * (b - 128) + 128 + bright + 15;
-          } else if (filterMode === 'bw') {
-            const threshold = 135 + shadowThreshold * 0.6;
-            const v = lum > threshold ? 255 : 0;
-            r = v;
-            g = v;
-            b = v;
+        for (let y = 0; y < h; y++) {
+          let rowSum = 0;
+          const rowOffset = y * w;
+          const satCurr = (y + 1) * stride;
+          const satPrev = y * stride;
+
+          for (let x = 0; x < w; x++) {
+            const pIdx = (rowOffset + x) * 4;
+            const l = 0.299 * d[pIdx] + 0.587 * d[pIdx + 1] + 0.114 * d[pIdx + 2];
+            lumArr[rowOffset + x] = l;
+            rowSum += l;
+            sat[satCurr + x + 1] = sat[satPrev + x + 1] + rowSum;
           }
+        }
 
-          d[i] = Math.min(255, Math.max(0, r));
-          d[i + 1] = Math.min(255, Math.max(0, g));
-          d[i + 2] = Math.min(255, Math.max(0, b));
+        const needsLocalBg = filterMode === 'magic' || filterMode === 'document' || filterMode === 'bw' || filterMode === 'color';
+        const radius = Math.max(22, Math.round(Math.min(w, h) / 16));
+        const shadowStrength = shadowThreshold / 100; // 0..1
+
+        for (let y = 0; y < h; y++) {
+          const y0 = y > radius ? y - radius : 0;
+          const y1 = y + radius < h ? y + radius : h - 1;
+          const sy0 = y0 * stride;
+          const sy1 = (y1 + 1) * stride;
+
+          for (let x = 0; x < w; x++) {
+            const idx = y * w + x;
+            const pIdx = idx * 4;
+
+            let r = d[pIdx];
+            let g = d[pIdx + 1];
+            let b = d[pIdx + 2];
+            const lum = lumArr[idx];
+
+            // Coring Unsharp Mask detail (sharpens text edges without amplifying flat paper noise)
+            let detail = 0;
+            if (x > 0 && x < w - 1 && y > 0 && y < h - 1) {
+              const localAvg5 =
+                (lum + lumArr[idx - 1] + lumArr[idx + 1] + lumArr[idx - w] + lumArr[idx + w]) * 0.2;
+              const diff = lum - localAvg5;
+              if (Math.abs(diff) > 5) {
+                detail = diff;
+              }
+            }
+
+            let localBg = 225;
+            if (needsLocalBg) {
+              const x0 = x > radius ? x - radius : 0;
+              const x1 = x + radius < w ? x + radius : w - 1;
+              const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+              const boxSum = sat[sy1 + x1 + 1] - sat[sy0 + x1 + 1] - sat[sy1 + x0] + sat[sy0 + x0];
+              const localMean = boxSum / area;
+              // Protect solid black emblems/headers from hollowing out by keeping a bright floor
+              localBg = Math.max(localMean * 1.07, 108);
+            }
+
+            if (filterMode === 'bw') {
+              // Adaptive Crisp Anti-Aliased Document (no broken strokes or shadow blotches)
+              const sharpLum = lum + detail * 0.85;
+              const rel = sharpLum / localBg;
+              const tHigh = 0.91 - shadowStrength * 0.08 - (bright / 40) * 0.05;
+              const span = 0.34 / Math.max(0.6, cont);
+              const tLow = Math.max(0.22, tHigh - span);
+
+              let val: number;
+              if (rel >= tHigh) {
+                val = 255;
+              } else if (rel <= tLow) {
+                val = 0;
+              } else {
+                const u = (rel - tLow) / (tHigh - tLow);
+                // Smooth perceptual curve preserves fine Thai tone marks and curves
+                const smooth = u * u * (3 - 2 * u);
+                val = 255 * Math.pow(smooth, 1.25);
+              }
+              r = val;
+              g = val;
+              b = val;
+            } else if (filterMode === 'document') {
+              // High-Clarity Grayscale Document with local background removal
+              const sharpLum = lum + detail * 0.75;
+              const ratio = sharpLum / localBg;
+              const whitePt = 0.94 - shadowStrength * 0.09;
+              const blackPt = 0.14 + Math.max(0, cont - 1) * 0.12;
+              let val = ((ratio - blackPt) / Math.max(0.15, whitePt - blackPt)) * 255;
+              val = (val - 128) * Math.min(1.5, Math.max(0.6, cont)) + 128 + bright;
+              r = val;
+              g = val;
+              b = val;
+            } else if (filterMode === 'magic') {
+              // Clear Scanner Magic Color: pure white paper + vivid stamps/signatures + sharp dark ink
+              const bgScale = Math.min(2.35, 255 / localBg);
+              const blend = 0.6 + shadowStrength * 0.4;
+              const effScale = 1 + (bgScale - 1) * blend;
+
+              r = r * effScale + detail * 0.7;
+              g = g * effScale + detail * 0.7;
+              b = b * effScale + detail * 0.7;
+
+              // Levels stretch to turn clean gray paper into snow-white while deepening ink
+              const whiteCutoff = 246 - shadowStrength * 28;
+              const blackFloor = 10 + Math.max(0, cont - 1) * 14;
+              const stretch = 255 / Math.max(60, whiteCutoff - blackFloor);
+              r = (r - blackFloor) * stretch;
+              g = (g - blackFloor) * stretch;
+              b = (b - blackFloor) * stretch;
+
+              // Subtle color vibrance boost so blue pen & red stamps pop
+              const avg = (r + g + b) / 3;
+              r = avg + (r - avg) * 1.15;
+              g = avg + (g - avg) * 1.15;
+              b = avg + (b - avg) * 1.15;
+
+              r = (r - 128) * cont + 128 + bright;
+              g = (g - 128) * cont + 128 + bright;
+              b = (b - 128) * cont + 128 + bright;
+            } else if (filterMode === 'color') {
+              const bgScale = Math.min(1.8, 255 / localBg);
+              const effScale = 1 + (bgScale - 1) * (0.28 + shadowStrength * 0.25);
+
+              r = r * effScale + detail * 0.6;
+              g = g * effScale + detail * 0.6;
+              b = b * effScale + detail * 0.6;
+
+              const avg = (r + g + b) / 3;
+              r = avg + (r - avg) * 1.24;
+              g = avg + (g - avg) * 1.24;
+              b = avg + (b - avg) * 1.24;
+
+              r = (r - 128) * cont + 128 + bright;
+              g = (g - 128) * cont + 128 + bright;
+              b = (b - 128) * cont + 128 + bright;
+            } else if (filterMode === 'photo') {
+              r = (r + detail * 0.5 - 128) * cont + 128 + bright + 4;
+              g = (g + detail * 0.5 - 128) * cont + 128 + bright + 4;
+              b = (b + detail * 0.5 - 128) * cont + 128 + bright + 4;
+            } else {
+              // original with custom bright/cont
+              r = (r - 128) * cont + 128 + bright;
+              g = (g - 128) * cont + 128 + bright;
+              b = (b - 128) * cont + 128 + bright;
+            }
+
+            d[pIdx] = r < 0 ? 0 : r > 255 ? 255 : r;
+            d[pIdx + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+            d[pIdx + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+          }
         }
 
         ctx.putImageData(imgData, 0, 0);
-        resolve(canvas.toDataURL('image/jpeg', 0.92));
+        const outUrl = canvas.toDataURL('image/jpeg', 0.95);
+        canvas.width = 0;
+        canvas.height = 0;
+        resolve(outUrl);
       };
     });
   };
@@ -580,14 +822,27 @@ export const ScanTool: React.FC = () => {
   };
 
   /**
-   * Live filter update in Step 2
+   * Live filter update in Step 2 (debounced + race-safe)
    */
   useEffect(() => {
-    if (activeStep === 'filter' && warpedImage) {
-      applyClearScannerFilters(warpedImage, activeFilter, brightness, contrast, shadowClean, 0).then(
-        setPreviewResultUrl
-      );
-    }
+    if (activeStep !== 'filter' || !warpedImage) return;
+    let cancelled = false;
+    setIsApplyingFilter(true);
+
+    const timer = setTimeout(() => {
+      applyClearScannerFilters(warpedImage, activeFilter, brightness, contrast, shadowClean, 0)
+        .then((res) => {
+          if (!cancelled) setPreviewResultUrl(res);
+        })
+        .finally(() => {
+          if (!cancelled) setIsApplyingFilter(false);
+        });
+    }, 50);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [activeStep, warpedImage, activeFilter, brightness, contrast, shadowClean]);
 
   /**
@@ -1276,12 +1531,20 @@ export const ScanTool: React.FC = () => {
           {/* Preview Image Workspace */}
           <div className="relative flex flex-1 items-center justify-center overflow-hidden p-4">
             {previewResultUrl ? (
-              <img
-                src={previewResultUrl}
-                alt="Processed Scan"
-                style={{ maxHeight: '72vh', maxWidth: '90vw' }}
-                className="rounded-lg object-contain shadow-2xl ring-1 ring-white/10"
-              />
+              <div className="relative flex items-center justify-center">
+                <img
+                  src={previewResultUrl}
+                  alt="Processed Scan"
+                  style={{ maxHeight: '72vh', maxWidth: '90vw' }}
+                  className="rounded-lg object-contain shadow-2xl ring-1 ring-white/10"
+                />
+                {isApplyingFilter && (
+                  <div className="absolute right-3 top-3 flex items-center gap-1.5 rounded-full bg-slate-900/85 px-3 py-1 text-[11px] font-medium text-emerald-300 shadow-lg backdrop-blur-sm">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    กำลังปรับความคมชัด...
+                  </div>
+                )}
+              </div>
             ) : (
               <Loader2 className="h-8 w-8 animate-spin text-emerald-400" />
             )}
@@ -1291,9 +1554,22 @@ export const ScanTool: React.FC = () => {
               <div className="absolute bottom-4 left-4 right-4 mx-auto max-w-md rounded-2xl border border-slate-700 bg-slate-900/95 p-4 shadow-2xl backdrop-blur-md">
                 <div className="mb-3 flex items-center justify-between">
                   <span className="text-xs font-bold text-slate-200">ปรับความสว่าง & ลบเงาละเอียด</span>
-                  <button type="button" onClick={() => setShowSliders(false)} className="text-slate-400 hover:text-white">
-                    <X className="h-4 w-4" />
-                  </button>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBrightness(0);
+                        setContrast(1.0);
+                        setShadowClean(50);
+                      }}
+                      className="text-[11px] font-semibold text-emerald-400 hover:underline"
+                    >
+                      รีเซ็ตค่าแสง
+                    </button>
+                    <button type="button" onClick={() => setShowSliders(false)} className="text-slate-400 hover:text-white">
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-3 text-xs">
@@ -1399,11 +1675,12 @@ export const ScanTool: React.FC = () => {
 
             <button
               type="button"
+              disabled={isApplyingFilter}
               onClick={handleSavePage}
-              className="flex h-12 w-12 items-center justify-center rounded-full bg-emerald-500 text-white shadow-lg transition hover:bg-emerald-600 active:scale-95"
+              className="flex h-12 w-12 items-center justify-center rounded-full bg-emerald-500 text-white shadow-lg transition hover:bg-emerald-600 active:scale-95 disabled:opacity-60"
               title="บันทึกหน้านี้"
             >
-              <Check className="h-6 w-6 stroke-[3]" />
+              {isApplyingFilter ? <Loader2 className="h-5 w-5 animate-spin" /> : <Check className="h-6 w-6 stroke-[3]" />}
             </button>
           </div>
         </div>

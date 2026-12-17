@@ -2,10 +2,13 @@ import { SiteSettings } from '../types/admin';
 
 const SETTINGS_KEY = 'teacher_tools_site_settings';
 
+export const LEGACY_SUBTITLE_PREFIX = 'รวม 16 เครื่องมือจำเป็นสำหรับงาน PDF';
+
 export const defaultSettings: SiteSettings = {
   siteTitle: 'เครื่องมือสำหรับครู (PDF & Office Tools)',
   heroTitle: 'ระบบจัดการเอกสาร PDF ใช้งานง่ายในที่เดียว',
-  siteSubtitle: 'รวม 16 เครื่องมือจำเป็นสำหรับงาน PDF และงานสำนักงานโรงเรียน ช่วยให้คุณสแกน สร้าง รวม แยก แปลงเป็น Word/รูปภาพ ใส่ลายน้ำ เซ็นเอกสาร และสร้าง QR Code แต่งรูป ได้สะดวกและปลอดภัย 100% ผ่านเว็บ',
+  siteSubtitle:
+    'รวม 22 เครื่องมืออัจฉริยะสำหรับงาน PDF และงานสำนักงานโรงเรียน ทั้งผู้ช่วย AI สแกนเอกสาร Clear Scanner แก้ไข PDF ปิดทับข้อมูลลับ (Redact) รวม-แยก-ลดขนาด แปลงเป็น Word/รูปภาพ ใส่ลายน้ำ เลขหน้า เซ็นเอกสาร สร้าง QR Code และแต่งรูป ได้สะดวกและปลอดภัย 100% ผ่านเว็บ',
   logoUrl: null,
   backgroundImageUrl: null,
   backgroundOpacity: 25,
@@ -31,6 +34,13 @@ export const defaultSettings: SiteSettings = {
   },
 };
 
+function normalizeSubtitle(subtitle?: string): string {
+  if (!subtitle || subtitle.startsWith(LEGACY_SUBTITLE_PREFIX)) {
+    return defaultSettings.siteSubtitle;
+  }
+  return subtitle;
+}
+
 export function loadSettings(): SiteSettings {
   try {
     const saved = localStorage.getItem(SETTINGS_KEY);
@@ -39,6 +49,7 @@ export function loadSettings(): SiteSettings {
     return {
       ...defaultSettings,
       ...parsed,
+      siteSubtitle: normalizeSubtitle(parsed.siteSubtitle),
       // Ensure Google Sheets URL defaults to the active Webhook if not customized
       googleSheetsWebhookUrl: parsed.googleSheetsWebhookUrl || defaultSettings.googleSheetsWebhookUrl,
     };
@@ -103,6 +114,7 @@ export async function syncSettingsFromCloud(): Promise<SiteSettings | null> {
         ...defaultSettings,
         ...localSettings,
         ...data.settings,
+        siteSubtitle: normalizeSubtitle(data.settings.siteSubtitle),
         googleSheetsWebhookUrl: url,
       };
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(mergedSettings));

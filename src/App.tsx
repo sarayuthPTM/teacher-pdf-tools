@@ -606,7 +606,10 @@ export const App: React.FC = () => {
                   {settings.heroTitle || 'ระบบจัดการเอกสาร PDF ใช้งานง่ายในที่เดียว'}
                 </h1>
                 <p className="mt-3 max-w-3xl text-sm leading-relaxed text-slate-600 dark:text-slate-300 sm:text-base">
-                  {settings.siteSubtitle}
+                  {(settings.siteSubtitle || '').replace(
+                    /รวม \d+ เครื่องมือ/,
+                    `รวม ${allToolsDefinition.filter((t) => !settings.disabledTools?.includes(t.id)).length} เครื่องมือ`
+                  )}
                 </p>
 
                 {/* Visitor & Online User Status Pills */}
